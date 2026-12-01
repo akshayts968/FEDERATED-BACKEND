@@ -108,6 +108,7 @@ global_model = BrainTumorCNN()
 global_models = {mid: create_model(mid) for mid in MODEL_REGISTRY}
 model_locks = {mid: threading.Lock() for mid in MODEL_REGISTRY}
 model_rounds = {mid: 0 for mid in MODEL_REGISTRY}
+client_project_assignments = {}
 
 
 def get_model_for_id(model_id="brain_tumor_mri"):
@@ -663,6 +664,29 @@ def token_required(f):
         except: return jsonify({'message': 'Invalid token'}), 401
         return f(data, *args, **kwargs)
     return decorated
+
+
+def require_roles(*allowed_roles):
+    """4-tier RBAC decorator (PATIENT, RECEPTIONIST, DOCTOR, HOSPITAL_ADMIN/ADMIN)."""
+    def decorator(f):
+        @wraps(f)
+        def wrapper(*args, **kwargs):
+            token = request.headers.get('x-access-token')
+            if not token:
+                return jsonify({'message': 'Token missing'}), 401
+            try:
+                data = jwt.decode(token, app.config['SECRET_KEY'], algorithms=["HS256"])
+            except Exception:
+                return jsonify({'message': 'Invalid token'}), 401
+            role = (data.get('role') or '').upper()
+            normalized = set(r.upper() for r in allowed_roles)
+            if 'HOSPITAL_ADMIN' in normalized:
+                normalized.add('ADMIN')
+            if role not in normalized:
+                return jsonify({'message': 'Forbidden: insufficient role'}), 403
+            return f(data, *args, **kwargs)
+        return wrapper
+    return decorator
 
 
 
@@ -1266,6 +1290,10 @@ def check_in():
         audit_ledger.add_block(user, {"revoked": True}, "REVOKED_ACCESS_ATTEMPT")
         return jsonify({"message": f"Node {user} is REVOKED"}), 403
 
+    model_id = data.get('model_id', 'brain_tumor_mri')
+    if user in client_project_assignments and client_project_assignments[user] != model_id:
+        return jsonify({"message": f"Node {user} is only authorized for {client_project_assignments[user]}"}), 403
+
     try:
         # 2. Extract Stats
         cpu_usage = data.get('cpu', 0)
@@ -1350,21 +1378,21 @@ def training_status():
 
 @app.route('/get-global-model', methods=['GET'])
 def get_global_model():
-    """Allows hospital clients to fetch the latest global model."""
+    """Allows hospital clients to fetch the latest global model for their assigned disease."""
     global global_model
     user = verify_mtls_certificate()
+    model_id = request.args.get('model_id', 'brain_tumor_mri')
     if user and is_node_revoked(user):
         audit_ledger.add_block(user, {"revoked": True}, "REVOKED_ACCESS_ATTEMPT")
         return jsonify({"message": f"Node {user} is REVOKED"}), 403
-    with aggregation_lock:
-        # Ensure global_model matches the current BrainTumorCNN parameter count
-        curr_params = sum(p.numel() for p in global_model.parameters())
-        expected_params = sum(p.numel() for p in BrainTumorCNN().parameters())
-        if curr_params != expected_params:
-            global_model = BrainTumorCNN().to(device)
+    if user and user in client_project_assignments and client_project_assignments[user] != model_id:
+        return jsonify({"message": f"Node {user} is not authorized for {model_id}"}), 403
 
-        # Use FP16 dictionary to keep memory and transfer footprint minimal (~49 MB)
-        model_state = global_model.state_dict()
+    target_model = get_model_for_id(model_id)
+    lock = model_locks.get(model_id, aggregation_lock)
+    with lock:
+        # Use FP16 dictionary to keep memory and transfer footprint minimal
+        model_state = target_model.state_dict()
         fp16_state = {k: v.half() if v.is_floating_point() else v for k, v in model_state.items()}
         
         buffer = io.BytesIO()
@@ -1407,6 +1435,10 @@ def submit_update():
     if is_node_revoked(user):
         audit_ledger.add_block(user, {"revoked": True}, "REVOKED_ACCESS_ATTEMPT")
         return jsonify({"message": f"Node {user} is REVOKED"}), 403
+
+    model_id = data.get('model_id', 'brain_tumor_mri')
+    if user in client_project_assignments and client_project_assignments[user] != model_id:
+        return jsonify({"message": f"Node {user} is only authorized for {client_project_assignments[user]}"}), 403
 
     try:
         if weights_file:
@@ -1627,6 +1659,28 @@ def register_disease_model(token_data):
     return jsonify({"message": f"Model {mid} registered successfully", "model_id": mid}), 201
 
 
+@app.route('/admin/client-assignments', methods=['GET'])
+def get_client_assignments():
+    return jsonify(client_project_assignments)
+
+
+@app.route('/admin/assign-client-project', methods=['POST'])
+@token_required
+def assign_client_project(token_data):
+    if token_data['role'] != 'ADMIN':
+        return jsonify({'message': 'Access Denied'}), 403
+    data = request.json or {}
+    username = (data.get('username') or '').strip()
+    model_id = (data.get('model_id') or 'brain_tumor_mri').strip()
+    if not username:
+        return jsonify({'message': 'username is required'}), 400
+    user_record = get_user_from_db(username)
+    if not user_record:
+        return jsonify({'message': f'Client "{username}" does not exist'}), 404
+    client_project_assignments[username] = model_id
+    return jsonify({'message': f'Assigned {username} to {model_id}', 'assignments': client_project_assignments})
+
+
 @app.route('/admin/rollback', methods=['POST'])
 @token_required
 def rollback_model(token_data):
@@ -1819,6 +1873,150 @@ def run_federated_training():
     training_state['status'] = 'Completed'
     connected_clients.clear()
     print("🏥 Training Completed.")
+
+# ==============================================================================
+# 🏥 HOSPITAL MANAGEMENT: OP TICKETING, DOCTORS & DAILY TASKS
+# ==============================================================================
+HOSPITAL_DOCTORS = [
+    {"id": "doc_1", "name": "Dr. A. Menon", "department": "Oncology", "prefix": "ONC", "room": "OP-101", "shift": "09:00 - 17:00", "max_tokens": 30, "is_available_today": True},
+    {"id": "doc_2", "name": "Dr. R. Nair", "department": "Neurology", "prefix": "NEU", "room": "OP-204", "shift": "09:30 - 16:30", "max_tokens": 25, "is_available_today": True},
+    {"id": "doc_3", "name": "Dr. S. Iyer", "department": "Pulmonology", "prefix": "PUL", "room": "OP-108", "shift": "10:00 - 18:00", "max_tokens": 30, "is_available_today": True},
+]
+OP_TOKENS = []
+OP_COUNTERS = {"ONC": 1, "NEU": 1, "PUL": 1}
+DAILY_TASKS = [
+    {"id": 1, "title": "Review pending MRI scans", "category": "Lab Reviews", "priority": "HIGH", "patient_ref": "ONC-001", "completed": False},
+    {"id": 2, "title": "Verify FL Round 1 checkpoints", "category": "FL Rounds", "priority": "MEDIUM", "patient_ref": "", "completed": False},
+]
+
+
+@app.route('/api/patient/doctors', methods=['GET'])
+def api_patient_doctors():
+    result = []
+    for doc in HOSPITAL_DOCTORS:
+        active_cnt = sum(1 for t in OP_TOKENS if t["doctor_id"] == doc["id"] and t["status"] != "COMPLETED")
+        result.append({**doc, "active_tokens": active_cnt})
+    return jsonify(result)
+
+
+@app.route('/api/patient/book-op', methods=['POST'])
+def api_patient_book_op():
+    data = request.json or {}
+    token = request.headers.get('x-access-token')
+    patient_id = data.get("patient_id") or "guest_patient"
+    if token and token != "GUEST_PATIENT_TOKEN":
+        try:
+            decoded = jwt.decode(token, app.config['SECRET_KEY'], algorithms=["HS256"])
+            patient_id = data.get("patient_id") or decoded.get("user") or patient_id
+        except Exception:
+            pass
+    doc_id = data.get("doctor_id", "doc_1")
+    doc = next((d for d in HOSPITAL_DOCTORS if d["id"] == doc_id), HOSPITAL_DOCTORS[0])
+    prefix = doc["prefix"]
+    num = OP_COUNTERS.get(prefix, 1)
+    OP_COUNTERS[prefix] = num + 1
+    token_str = f"{prefix}-{num:03d}"
+    entry = {
+        "token": token_str,
+        "patient_id": patient_id,
+        "doctor_id": doc["id"],
+        "doctor_name": doc["name"],
+        "department": doc["department"],
+        "room": doc["room"],
+        "date": data.get("date", datetime.date.today().isoformat()),
+        "slot": data.get("slot", "Morning"),
+        "status": "BOOKED",
+        "clinical_notes": "",
+    }
+    OP_TOKENS.append(entry)
+    return jsonify(entry), 201
+
+
+@app.route('/api/patient/my-tokens', methods=['GET'])
+def api_patient_my_tokens():
+    token = request.headers.get('x-access-token')
+    uid = request.args.get("patient_id") or "guest_patient"
+    if token and token != "GUEST_PATIENT_TOKEN":
+        try:
+            decoded = jwt.decode(token, app.config['SECRET_KEY'], algorithms=["HS256"])
+            uid = decoded.get("user") or uid
+        except Exception:
+            pass
+    mine = [t for t in OP_TOKENS if t["patient_id"] == uid]
+    return jsonify(mine)
+
+
+@app.route('/api/op/queue', methods=['GET'])
+@require_roles('RECEPTIONIST', 'DOCTOR', 'HOSPITAL_ADMIN')
+def api_op_queue(token_data):
+    return jsonify(OP_TOKENS)
+
+
+@app.route('/api/op/advance-token', methods=['POST'])
+@require_roles('RECEPTIONIST', 'DOCTOR', 'HOSPITAL_ADMIN')
+def api_op_advance_token(token_data):
+    data = request.json or {}
+    tok = data.get("token")
+    order = ["BOOKED", "CHECKED_IN", "IN_CONSULTATION", "COMPLETED"]
+    for item in OP_TOKENS:
+        if item["token"] == tok:
+            idx = order.index(item["status"]) if item["status"] in order else 0
+            item["status"] = order[min(idx + 1, len(order) - 1)]
+            return jsonify(item)
+    return jsonify({"message": "Token not found"}), 404
+
+
+@app.route('/api/op/doctor-availability', methods=['POST'])
+@require_roles('RECEPTIONIST', 'DOCTOR', 'HOSPITAL_ADMIN')
+def api_op_doctor_availability(token_data):
+    data = request.json or {}
+    doc_id = data.get("doctor_id")
+    for doc in HOSPITAL_DOCTORS:
+        if doc["id"] == doc_id:
+            doc["is_available_today"] = not doc["is_available_today"]
+            return jsonify(doc)
+    return jsonify({"message": "Doctor not found"}), 404
+
+
+@app.route('/api/op/clinical-notes', methods=['POST'])
+@require_roles('DOCTOR', 'HOSPITAL_ADMIN')
+def api_op_clinical_notes(token_data):
+    data = request.json or {}
+    tok = data.get("token")
+    for item in OP_TOKENS:
+        if item["token"] == tok:
+            item["clinical_notes"] = data.get("notes", "")
+            return jsonify(item)
+    return jsonify({"message": "Token not found"}), 404
+
+
+@app.route('/api/tasks', methods=['GET', 'POST'])
+@require_roles('RECEPTIONIST', 'DOCTOR', 'HOSPITAL_ADMIN')
+def api_tasks(token_data):
+    if request.method == 'GET':
+        return jsonify(DAILY_TASKS)
+    data = request.json or {}
+    new_task = {
+        "id": (max([t["id"] for t in DAILY_TASKS]) + 1) if DAILY_TASKS else 1,
+        "title": data.get("title", "Untitled Task"),
+        "category": data.get("category", "OP Follow-ups"),
+        "priority": data.get("priority", "MEDIUM"),
+        "patient_ref": data.get("patient_ref", ""),
+        "completed": False,
+    }
+    DAILY_TASKS.append(new_task)
+    return jsonify(new_task), 201
+
+
+@app.route('/api/tasks/<int:task_id>/toggle', methods=['PATCH'])
+@require_roles('RECEPTIONIST', 'DOCTOR', 'HOSPITAL_ADMIN')
+def api_toggle_task(token_data, task_id):
+    for t in DAILY_TASKS:
+        if t["id"] == task_id:
+            t["completed"] = not t["completed"]
+            return jsonify(t)
+    return jsonify({"message": "Task not found"}), 404
+
 
 if __name__ == '__main__':
     port = int(os.getenv('PORT', 5000))
