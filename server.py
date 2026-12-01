@@ -15,7 +15,7 @@ import jwt
 from functools import wraps
 from flask import Flask, request, jsonify
 from flask_cors import CORS
-from model import BrainTumorCNN
+from model import BrainTumorCNN, MODEL_REGISTRY, create_model
 from torchvision import datasets, transforms
 from torch.utils.data import DataLoader
 import os
@@ -25,7 +25,7 @@ import json
 import time
 import mysql.connector
 from mysql.connector import pooling
-from pytorch_grad_cam import GradCAM
+from pytorch_grad_cam import GradCAM, GradCAMPlusPlus
 from pytorch_grad_cam.utils.image import show_cam_on_image
 from PIL import Image
 import os
@@ -105,6 +105,17 @@ training_state = {
 connected_clients = {}
 detailed_logs = []  
 global_model = BrainTumorCNN()
+global_models = {mid: create_model(mid) for mid in MODEL_REGISTRY}
+model_locks = {mid: threading.Lock() for mid in MODEL_REGISTRY}
+model_rounds = {mid: 0 for mid in MODEL_REGISTRY}
+
+
+def get_model_for_id(model_id="brain_tumor_mri"):
+    if model_id not in global_models:
+        global_models[model_id] = create_model(model_id)
+        model_locks[model_id] = threading.Lock()
+        model_rounds[model_id] = 0
+    return global_models[model_id]
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 DEVICE = device
 
@@ -132,6 +143,29 @@ def get_db_connection():
         except Exception as e:
             print(f"⚠️ Pool connection failed, falling back to direct: {e}")
     return mysql.connector.connect(**DB_CONFIG)
+
+def is_node_revoked(username):
+    """Checks MySQL hospital registry for REVOKED status."""
+    if not username:
+        return False
+    user_info = get_user_from_db(username)
+    return bool(user_info and user_info.get('status') == 'REVOKED')
+
+
+def compute_merkle_root(hashes):
+    """Computes a SHA-256 Merkle Root over a list of update hashes."""
+    if not hashes:
+        return hashlib.sha256(b"EMPTY").hexdigest()
+    layer = list(hashes)
+    while len(layer) > 1:
+        if len(layer) % 2 == 1:
+            layer.append(layer[-1])
+        layer = [
+            hashlib.sha256((layer[i] + layer[i + 1]).encode()).hexdigest()
+            for i in range(0, len(layer), 2)
+        ]
+    return layer[0]
+
 
 def get_user_from_db(username):
     """Fetches a user record from MySQL."""
@@ -523,11 +557,23 @@ def aggregate_securely(global_model, client_data_list, ledger, threshold_std=1.5
         print("CRITICAL: All clients rejected! Keeping previous model.")
         return global_model.state_dict()
 
-    # Aggregate
+    # Byzantine-Resilient Coordinate-Wise Trimmed Mean + FedBN Aggregation
     avg_weights = {}
+    global_state = global_model.state_dict()
     for key in accepted_weights[0].keys():
-        avg_weights[key] = torch.stack([w[key] for w in accepted_weights]).mean(dim=0)
-        
+        # FedBN: keep BatchNorm running stats local
+        if any(bn in key for bn in ("running_mean", "running_var", "num_batches_tracked")):
+            avg_weights[key] = global_state[key]
+            continue
+        stacked = torch.stack([w[key].float() for w in accepted_weights], dim=0)
+        if stacked.shape[0] >= 5:
+            trim_k = max(1, int(0.1 * stacked.shape[0]))
+            sorted_vals, _ = torch.sort(stacked, dim=0)
+            trimmed = sorted_vals[trim_k:-trim_k]
+            avg_weights[key] = trimmed.mean(dim=0).to(global_state[key].dtype)
+        else:
+            avg_weights[key] = stacked.mean(dim=0).to(global_state[key].dtype)
+
     return avg_weights
 
 # ==============================================================================
@@ -1216,6 +1262,9 @@ def check_in():
 
     if not user:
         return jsonify({"message": "Identity verification failed"}), 401
+    if is_node_revoked(user):
+        audit_ledger.add_block(user, {"revoked": True}, "REVOKED_ACCESS_ATTEMPT")
+        return jsonify({"message": f"Node {user} is REVOKED"}), 403
 
     try:
         # 2. Extract Stats
@@ -1303,6 +1352,10 @@ def training_status():
 def get_global_model():
     """Allows hospital clients to fetch the latest global model."""
     global global_model
+    user = verify_mtls_certificate()
+    if user and is_node_revoked(user):
+        audit_ledger.add_block(user, {"revoked": True}, "REVOKED_ACCESS_ATTEMPT")
+        return jsonify({"message": f"Node {user} is REVOKED"}), 403
     with aggregation_lock:
         # Ensure global_model matches the current BrainTumorCNN parameter count
         curr_params = sum(p.numel() for p in global_model.parameters())
@@ -1351,6 +1404,9 @@ def submit_update():
 
     if not user:
         return jsonify({"message": "Unauthorized"}), 401
+    if is_node_revoked(user):
+        audit_ledger.add_block(user, {"revoked": True}, "REVOKED_ACCESS_ATTEMPT")
+        return jsonify({"message": f"Node {user} is REVOKED"}), 403
 
     try:
         if weights_file:
@@ -1454,19 +1510,39 @@ def predict_image(token_data):
     except:
         return jsonify({'message': 'Model loading failed'}), 500
         
+    # Monte Carlo Dropout (10 stochastic forward passes) + Energy-Based OOD
     model.eval()
+    for m in model.modules():
+        if isinstance(m, torch.nn.Dropout):
+            m.train()
 
+    mc_probs = []
+    mc_logits = []
     with torch.no_grad():
-        outputs = model(img)
-        probs = torch.softmax(outputs, dim=1)
-        conf, pred_idx = torch.max(probs, 1)
+        for _ in range(10):
+            logits = model(img)
+            mc_logits.append(logits)
+            mc_probs.append(torch.softmax(logits, dim=1))
+
+    stacked_probs = torch.stack(mc_probs, dim=0)
+    mean_probs = stacked_probs.mean(dim=0)
+    std_probs = stacked_probs.std(dim=0)
+    mean_logits = torch.stack(mc_logits, dim=0).mean(dim=0)
+
+    conf, pred_idx = torch.max(mean_probs, dim=1)
+    uncertainty_std = std_probs[0, pred_idx.item()].item()
+    energy_score = float(-torch.logsumexp(mean_logits, dim=1).item())
+    is_ood = conf.item() < 0.55 or energy_score > -2.0
 
     classes = ['glioma_tumor','meningioma_tumor','no_tumor','pituitary_tumor']
-    prediction = classes[pred_idx.item()]
-    
+    prediction = "OUT_OF_DISTRIBUTION" if is_ood else classes[pred_idx.item()]
+
     return jsonify({
         'prediction': prediction,
-        'confidence': conf.item(),
+        'confidence': round(conf.item(), 4),
+        'uncertainty_std': round(uncertainty_std, 4),
+        'energy_score': round(energy_score, 4),
+        'is_ood': is_ood,
         'model_used': os.path.basename(model_path),
         'available_models': saved_models
     })
@@ -1490,8 +1566,11 @@ def explain_prediction():
         rgb_img = np.array(pil_img.resize((224, 224)))
         rgb_img = np.float32(rgb_img) / 255
 
-        target_layers = [global_model.conv_layers[6]] 
-        cam = GradCAM(model=global_model, target_layers=target_layers)
+        target_layers = [global_model.conv_layers[-1]]
+        try:
+            cam = GradCAMPlusPlus(model=global_model, target_layers=target_layers)
+        except Exception:
+            cam = GradCAM(model=global_model, target_layers=target_layers)
         grayscale_cam = cam(input_tensor=input_tensor, targets=None)[0, :]
         visualization = show_cam_on_image(rgb_img, grayscale_cam, use_rgb=True)
         
@@ -1506,6 +1585,67 @@ def explain_prediction():
         print(f"XAI Error: {e}")
         return jsonify({'error': str(e)}), 500
     
+@app.route('/admin/models', methods=['GET'])
+def list_disease_models():
+    """Returns all registered disease/cancer models and their metadata."""
+    catalog = []
+    for mid, cfg in MODEL_REGISTRY.items():
+        catalog.append({
+            "model_id": mid,
+            "display_name": cfg["display_name"],
+            "modality": cfg["modality"],
+            "arch": cfg.get("arch", "densenet121"),
+            "image_size": cfg.get("image_size", 224),
+            "classes": cfg["classes"],
+            "current_round": model_rounds.get(mid, 0),
+            "status": "ACTIVE",
+        })
+    return jsonify(catalog)
+
+
+@app.route('/admin/models', methods=['POST'])
+@token_required
+def register_disease_model(token_data):
+    """Registers and initializes a new cancer/disease model."""
+    if token_data['role'] != 'ADMIN':
+        return jsonify({'message': 'Access Denied'}), 403
+    data = request.json or {}
+    mid = (data.get('model_id') or '').strip()
+    if not mid:
+        return jsonify({'message': 'model_id is required'}), 400
+    MODEL_REGISTRY[mid] = {
+        "display_name": data.get('display_name', mid),
+        "modality": data.get('modality', 'Medical Imaging'),
+        "arch": data.get('arch', 'densenet121'),
+        "in_channels": 3,
+        "image_size": int(data.get('image_size', 224)),
+        "classes": data.get('classes', ["class_0", "class_1"]),
+    }
+    global_models[mid] = create_model(mid)
+    model_locks[mid] = threading.Lock()
+    model_rounds[mid] = 0
+    return jsonify({"message": f"Model {mid} registered successfully", "model_id": mid}), 201
+
+
+@app.route('/admin/rollback', methods=['POST'])
+@token_required
+def rollback_model(token_data):
+    """Restores global_model to a previously saved .pth checkpoint."""
+    global global_model
+    if token_data['role'] != 'ADMIN':
+        return jsonify({'message': 'Access Denied'}), 403
+    data = request.json or {}
+    version = data.get('version')
+    if not version:
+        return jsonify({'message': 'Missing model version filename'}), 400
+    model_path = os.path.join("model", os.path.basename(version))
+    if not os.path.exists(model_path):
+        return jsonify({'message': f'Checkpoint {version} not found'}), 404
+    with aggregation_lock:
+        global_model.load_state_dict(torch.load(model_path, map_location=device))
+    return jsonify({'message': f'Rolled back global model to {version}'})
+
+
 @app.route('/admin/refresh-chain', methods=['POST'])
 @token_required
 def refresh_chain_route(token_data):
