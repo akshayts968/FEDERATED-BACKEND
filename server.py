@@ -6,6 +6,7 @@ import gzip
 import base64
 import datetime
 import threading
+import queue
 import requests
 import random
 import gc
@@ -23,6 +24,7 @@ import hashlib
 import json
 import time
 import mysql.connector
+from mysql.connector import pooling
 from pytorch_grad_cam import GradCAM
 from pytorch_grad_cam.utils.image import show_cam_on_image
 from PIL import Image
@@ -110,7 +112,25 @@ app = Flask(__name__)
 app.config['SECRET_KEY'] = os.getenv('FLASK_SECRET', 'fallback-secret-key')
 CORS(app, resources={r"/*": {"origins": "*"}}, supports_credentials=False)
 
+# MySQL Connection Pool for High Concurrency (handles 1000+ nodes)
+db_pool = None
+try:
+    db_pool = pooling.MySQLConnectionPool(
+        pool_name="fl_pool",
+        pool_size=int(os.getenv("DB_POOL_SIZE", 15)),
+        pool_reset_session=True,
+        **DB_CONFIG
+    )
+    print("✅ MySQL Connection Pool successfully initialized.")
+except Exception as pool_err:
+    print(f"⚠️ Could not initialize connection pool ({pool_err}). Falling back to direct connections.")
+
 def get_db_connection():
+    if db_pool:
+        try:
+            return db_pool.get_connection()
+        except Exception as e:
+            print(f"⚠️ Pool connection failed, falling back to direct: {e}")
     return mysql.connector.connect(**DB_CONFIG)
 
 def get_user_from_db(username):
@@ -509,6 +529,83 @@ def aggregate_securely(global_model, client_data_list, ledger, threshold_std=1.5
         avg_weights[key] = torch.stack([w[key] for w in accepted_weights]).mean(dim=0)
         
     return avg_weights
+
+# ==============================================================================
+# 🚀 HIGH-CONCURRENCY ASYNCHRONOUS UPDATE PIPELINE (1000+ Hospital Clients)
+# ==============================================================================
+update_queue = queue.Queue()
+aggregation_lock = threading.Lock()
+AGGREGATION_BATCH_SIZE = int(os.getenv("AGGREGATION_BATCH_SIZE", 5)) # Flush every 5 updates or timeout
+AGGREGATION_TIMEOUT = float(os.getenv("AGGREGATION_TIMEOUT", 15.0)) # Wait max 15 seconds before aggregating
+
+def background_aggregation_worker():
+    """Continuously consumes client updates in batches and safely aggregates them."""
+    global global_model
+    print("⚡ [ASYNC ENGINE] Background Aggregation Worker started for concurrent hospital updates.")
+    while True:
+        batch = []
+        start_wait = time.time()
+        
+        # Collect updates up to AGGREGATION_BATCH_SIZE or until timeout expires
+        while len(batch) < AGGREGATION_BATCH_SIZE:
+            time_left = max(0.1, AGGREGATION_TIMEOUT - (time.time() - start_wait))
+            try:
+                item = update_queue.get(timeout=time_left)
+                batch.append(item)
+                update_queue.task_done()
+            except queue.Empty:
+                break
+        
+        if not batch:
+            continue
+            
+        print(f"\n📦 [ASYNC ENGINE] Processing batch of {len(batch)} client update(s)...")
+        with aggregation_lock:
+            try:
+                curr_params = sum(p.numel() for p in global_model.parameters())
+                # Reconstruct client updates for aggregate_securely
+                client_updates_for_agg = []
+                losses = []
+                accuracies = []
+
+                for update_item in batch:
+                    user_id = update_item['user']
+                    weights = update_item['weights']
+                    losses.append(update_item['loss'])
+                    accuracies.append(update_item['accuracy'])
+
+                    incoming_params = sum(v.numel() for v in weights.values())
+                    if curr_params != incoming_params:
+                        global_model = BrainTumorCNN().to(device)
+                        curr_params = incoming_params
+
+                    client_updates_for_agg.append({'id': user_id, 'weights': weights})
+
+                # Perform secure multi-client aggregation
+                safe_weights = aggregate_securely(global_model, client_updates_for_agg, audit_ledger)
+                global_model.load_state_dict(safe_weights)
+
+                # Update training metrics
+                training_state["current_round"] = training_state.get("current_round", 0) + 1
+                avg_loss = sum(losses) / len(losses)
+                avg_acc = sum(accuracies) / len(accuracies)
+                training_state["loss_history"].append(avg_loss)
+                training_state["accuracy_history"].append(avg_acc)
+
+                # Save checkpoint
+                os.makedirs("model", exist_ok=True)
+                r = training_state["current_round"]
+                torch.save(global_model.state_dict(), f"model/global_model_v{r}_acc_{avg_acc:.2f}.pth")
+
+                print(f"🎉 [ASYNC ENGINE] Batch aggregation complete! Round: {r} | Avg Acc: {avg_acc:.2f}% | Avg Loss: {avg_loss:.4f}\n")
+            except Exception as batch_err:
+                print(f"❌ [ASYNC ENGINE] Error during batch aggregation: {batch_err}")
+            finally:
+                del batch
+                gc.collect()
+
+# Start background aggregation worker daemon thread
+threading.Thread(target=background_aggregation_worker, daemon=True).start()
 
 def token_required(f):
     @wraps(f)
@@ -1199,25 +1296,27 @@ def start_training_route(token_data):
 def training_status():
     status = training_state.copy()
     status['connected_clients'] = list(connected_clients)
+    status['queue_depth'] = update_queue.qsize()
     return jsonify(status)
 
 @app.route('/get-global-model', methods=['GET'])
 def get_global_model():
     """Allows hospital clients to fetch the latest global model."""
     global global_model
-    # Ensure global_model matches the current BrainTumorCNN parameter count
-    curr_params = sum(p.numel() for p in global_model.parameters())
-    expected_params = sum(p.numel() for p in BrainTumorCNN().parameters())
-    if curr_params != expected_params:
-        global_model = BrainTumorCNN().to(device)
+    with aggregation_lock:
+        # Ensure global_model matches the current BrainTumorCNN parameter count
+        curr_params = sum(p.numel() for p in global_model.parameters())
+        expected_params = sum(p.numel() for p in BrainTumorCNN().parameters())
+        if curr_params != expected_params:
+            global_model = BrainTumorCNN().to(device)
 
-    # Use FP16 dictionary to keep memory and transfer footprint minimal (~1.6 MB)
-    model_state = global_model.state_dict()
-    fp16_state = {k: v.half() if v.is_floating_point() else v for k, v in model_state.items()}
-    
-    buffer = io.BytesIO()
-    torch.save(fp16_state, buffer, _use_new_zipfile_serialization=False)
-    buffer.seek(0)
+        # Use FP16 dictionary to keep memory and transfer footprint minimal (~49 MB)
+        model_state = global_model.state_dict()
+        fp16_state = {k: v.half() if v.is_floating_point() else v for k, v in model_state.items()}
+        
+        buffer = io.BytesIO()
+        torch.save(fp16_state, buffer, _use_new_zipfile_serialization=False)
+        buffer.seek(0)
     
     from flask import send_file
     return send_file(
@@ -1229,8 +1328,7 @@ def get_global_model():
 
 @app.route('/submit-update', methods=['POST'])
 def submit_update():
-    """Asynchronous/Any-time update submission endpoint for hospitals."""
-    global global_model
+    """High-concurrency Asynchronous/Any-time update submission endpoint for hospitals."""
     user = verify_mtls_certificate()
 
     # Support multipart/form-data binary upload OR json fallback
@@ -1268,36 +1366,29 @@ def submit_update():
         # Convert half-precision back to float if necessary
         weights = {k: v.float() if v.dtype == torch.float16 else v for k, v in weights.items()}
 
-        # Ensure global_model parameters match the incoming update's architecture
-        curr_params = sum(p.numel() for p in global_model.parameters())
-        incoming_params = sum(v.numel() for v in weights.values())
-        if curr_params != incoming_params:
-            global_model = BrainTumorCNN().to(device)
-
         loss = float(data.get('loss', 0.0))
         acc = float(data.get('accuracy', 0.0))
 
-        # Dynamically aggregate this hospital's update into the global model
-        client_update = [{'id': user, 'weights': weights}]
-        safe_weights = aggregate_securely(global_model, client_update, audit_ledger)
-        global_model.load_state_dict(safe_weights)
+        # Enqueue the verified update into the asynchronous aggregation pipeline
+        update_queue.put({
+            'user': user,
+            'weights': weights,
+            'loss': loss,
+            'accuracy': acc,
+            'timestamp': time.time()
+        })
 
-        # Update training metrics
-        training_state["current_round"] = training_state.get("current_round", 0) + 1
-        training_state["loss_history"].append(loss)
-        training_state["accuracy_history"].append(acc)
-
-        # Save checkpoint
-        os.makedirs("model", exist_ok=True)
-        r = training_state["current_round"]
-        torch.save(global_model.state_dict(), f"model/global_model_v{r}_acc_{acc:.2f}.pth")
+        queue_len = update_queue.qsize()
+        print(f"📥 [ASYNC QUEUE] Update queued from {user} (Loss: {loss:.4f}, Acc: {acc:.2f}%). Pending in queue: {queue_len}")
 
         return jsonify({
-            "message": f"Update from {user} successfully verified and incorporated into global model.",
-            "current_round": training_state["current_round"]
+            "message": f"Update from {user} accepted and queued for batch aggregation.",
+            "status": "queued",
+            "queue_depth": queue_len,
+            "current_round": training_state.get("current_round", 0)
         }), 200
     except Exception as e:
-        print(f"❌ Error processing update from {user}: {e}")
+        print(f"❌ Error queuing update from {user}: {e}")
         return jsonify({"error": str(e)}), 500
 
 @app.route('/admin/audit-log', methods=['GET'])
