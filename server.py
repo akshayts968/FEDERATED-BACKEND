@@ -205,7 +205,14 @@ def compute_merkle_root(hashes):
 
 
 def get_user_from_db(username):
-    """Fetches a user record from MySQL."""
+    """Fetches a user record from MongoDB (with MySQL fallback)."""
+    if MONGO_AVAILABLE and MONGO_URI:
+        try:
+            u = _mongo_db["users"].find_one({"username": username})
+            if u:
+                return u
+        except Exception as m_err:
+            print(f"⚠️ MongoDB User Lookup Error: {m_err}")
     try:
         conn = get_db_connection()
         cursor = conn.cursor(dictionary=True) 
