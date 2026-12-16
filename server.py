@@ -1598,14 +1598,19 @@ def predict_image(token_data):
     else:
         return jsonify({'message': 'No trained models available'}), 400
 
-    model = BrainTumorCNN()
+    gc.collect()
+    model = global_model
     model.to(device)
     try:
-        model.load_state_dict(torch.load(model_path, map_location=device))
-    except:
+        state = torch.load(model_path, map_location=device)
+        state = {k: v.float() if v.dtype == torch.float16 else v for k, v in state.items()}
+        model.load_state_dict(state, strict=False)
+        del state
+        gc.collect()
+    except Exception:
         return jsonify({'message': 'Model loading failed'}), 500
-        
-    # Monte Carlo Dropout (10 stochastic forward passes) + Energy-Based OOD
+
+    # Monte Carlo Dropout (3 stochastic forward passes for 512MB RAM) + Energy-Based OOD
     model.eval()
     for m in model.modules():
         if isinstance(m, torch.nn.Dropout):
@@ -1614,7 +1619,7 @@ def predict_image(token_data):
     mc_probs = []
     mc_logits = []
     with torch.no_grad():
-        for _ in range(10):
+        for _ in range(3):
             logits = model(img)
             mc_logits.append(logits)
             mc_probs.append(torch.softmax(logits, dim=1))
