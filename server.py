@@ -1,4 +1,5 @@
 import torch
+torch.set_num_threads(1)
 from dotenv import load_dotenv
 load_dotenv()
 import ssl
@@ -1644,28 +1645,14 @@ def predict_image(token_data):
     except Exception:
         return jsonify({'message': 'Model loading failed'}), 500
 
-    # Monte Carlo Dropout (3 stochastic forward passes for 512MB RAM) + Energy-Based OOD
+    # Single lightweight inference_mode() pass for 512MB RAM
     model.eval()
-    for m in model.modules():
-        if isinstance(m, torch.nn.Dropout):
-            m.train()
-
-    mc_probs = []
-    mc_logits = []
-    with torch.no_grad():
-        for _ in range(3):
-            logits = model(img)
-            mc_logits.append(logits)
-            mc_probs.append(torch.softmax(logits, dim=1))
-
-    stacked_probs = torch.stack(mc_probs, dim=0)
-    mean_probs = stacked_probs.mean(dim=0)
-    std_probs = stacked_probs.std(dim=0)
-    mean_logits = torch.stack(mc_logits, dim=0).mean(dim=0)
-
-    conf, pred_idx = torch.max(mean_probs, dim=1)
-    uncertainty_std = std_probs[0, pred_idx.item()].item()
-    energy_score = float(-torch.logsumexp(mean_logits, dim=1).item())
+    with torch.inference_mode():
+        logits = model(img)
+        probs = torch.softmax(logits, dim=1)
+        conf, pred_idx = torch.max(probs, dim=1)
+        energy_score = float(-torch.logsumexp(logits, dim=1).item())
+        uncertainty_std = 0.0
     is_ood = conf.item() < 0.55 or energy_score > -2.0
 
     classes = ['glioma_tumor','meningioma_tumor','no_tumor','pituitary_tumor']
