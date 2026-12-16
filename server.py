@@ -130,18 +130,19 @@ app = Flask(__name__)
 app.config['SECRET_KEY'] = os.getenv('FLASK_SECRET', 'fallback-secret-key')
 CORS(app, resources={r"/*": {"origins": "*"}}, supports_credentials=False)
 
-# MySQL Connection Pool for High Concurrency (handles 1000+ nodes)
+# MySQL Connection Pool (skipped when using MongoDB Atlas)
 db_pool = None
-try:
-    db_pool = pooling.MySQLConnectionPool(
-        pool_name="fl_pool",
-        pool_size=int(os.getenv("DB_POOL_SIZE", 15)),
-        pool_reset_session=True,
-        **DB_CONFIG
-    )
-    print("✅ MySQL Connection Pool successfully initialized.")
-except Exception as pool_err:
-    print(f"⚠️ Could not initialize connection pool ({pool_err}). Falling back to direct connections.")
+if not os.getenv("MONGO_URI"):
+    try:
+        db_pool = pooling.MySQLConnectionPool(
+            pool_name="fl_pool",
+            pool_size=int(os.getenv("DB_POOL_SIZE", 15)),
+            pool_reset_session=True,
+            **DB_CONFIG
+        )
+        print("✅ MySQL Connection Pool successfully initialized.")
+    except Exception as pool_err:
+        print(f"⚠️ Could not initialize connection pool ({pool_err}). Falling back to direct connections.")
 
 def get_db_connection():
     if db_pool:
@@ -253,6 +254,21 @@ class AuditChain:
         self.load_chain_from_db()
 
     def load_chain_from_db(self):
+        if MONGO_AVAILABLE and MONGO_URI:
+            try:
+                rows = list(_mongo_db["audit_ledger"].find().sort("block_index", 1))
+                if not rows:
+                    self.create_genesis_block()
+                else:
+                    for row in rows:
+                        b = Block(row['block_index'], row['timestamp'], row['client_id'], row['update_hash'], row['status'], row['previous_hash'])
+                        b.hash = row['current_hash']
+                        self.chain.append(b)
+                return
+            except Exception as m_err:
+                print(f"⚠️ MongoDB AuditChain load error: {m_err}")
+                self.create_genesis_block()
+                return
         try:
             conn = get_db_connection()
             cursor = conn.cursor(dictionary=True)
@@ -294,6 +310,21 @@ class AuditChain:
             print(f"🔗 BLOCKCHAIN: Added Block #{new_block.index} to MySQL | Status: {status}")
 
     def save_block_to_db(self, block):
+        if MONGO_AVAILABLE and MONGO_URI:
+            try:
+                _mongo_db["audit_ledger"].insert_one({
+                    "block_index": block.index,
+                    "timestamp": block.timestamp,
+                    "client_id": block.client_id,
+                    "update_hash": block.update_hash,
+                    "status": block.status,
+                    "previous_hash": block.previous_hash,
+                    "current_hash": block.hash,
+                })
+                return True
+            except Exception as m_err:
+                print(f"⚠️ MongoDB save_block error: {m_err}")
+                return False
         try:
             conn = get_db_connection()
             cursor = conn.cursor()
@@ -1120,6 +1151,9 @@ def request_access(token_data):
 @token_required
 def get_pending_users(token_data):
     if token_data['role'] != 'ADMIN': return jsonify({'message': 'Access Denied'}), 403
+    if MONGO_AVAILABLE and MONGO_URI:
+        users = list(_mongo_db["users"].find({"role": "HOSPITAL", "status": "PENDING"}, {"_id": 0, "username": 1, "email": 1, "status": 1}))
+        return jsonify(users)
     try:
         conn = get_db_connection()
         cursor = conn.cursor(dictionary=True)
