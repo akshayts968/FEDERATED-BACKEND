@@ -15,7 +15,7 @@ import jwt
 from functools import wraps
 from flask import Flask, request, jsonify
 from flask_cors import CORS
-from model import BrainTumorCNN, MODEL_REGISTRY, create_model
+from model import BrainTumorCNN, MODEL_REGISTRY, create_model, ModalityGatekeeper
 from torchvision import datasets, transforms
 from torch.utils.data import DataLoader
 import os
@@ -25,6 +25,12 @@ import json
 import time
 import mysql.connector
 from mysql.connector import pooling
+try:
+    from pymongo import MongoClient
+    import gridfs
+    MONGO_AVAILABLE = True
+except ImportError:
+    MONGO_AVAILABLE = False
 from pytorch_grad_cam import GradCAM, GradCAMPlusPlus
 from pytorch_grad_cam.utils.image import show_cam_on_image
 from PIL import Image
@@ -104,8 +110,8 @@ training_state = {
 }
 connected_clients = {}
 detailed_logs = []  
-global_model = BrainTumorCNN()
-global_models = {mid: create_model(mid) for mid in MODEL_REGISTRY}
+global_model = BrainTumorCNN(pretrained=False)
+global_models = {}
 model_locks = {mid: threading.Lock() for mid in MODEL_REGISTRY}
 model_rounds = {mid: 0 for mid in MODEL_REGISTRY}
 client_project_assignments = {}
@@ -144,6 +150,36 @@ def get_db_connection():
         except Exception as e:
             print(f"⚠️ Pool connection failed, falling back to direct: {e}")
     return mysql.connector.connect(**DB_CONFIG)
+
+
+# MongoDB GridFS for persistent .pth model checkpoints
+grid_fs = None
+MONGO_URI = os.getenv("MONGO_URI")
+if MONGO_AVAILABLE and MONGO_URI:
+    try:
+        _mongo_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
+        _mongo_db = _mongo_client["federated_models"]
+        grid_fs = gridfs.GridFS(_mongo_db)
+        print("✅ MongoDB GridFS connected for persistent model storage.")
+    except Exception as m_err:
+        print(f"⚠️ MongoDB GridFS connection failed: {m_err}")
+
+
+def save_checkpoint_to_gridfs(filename, state_dict):
+    """Saves FP16 checkpoint to disk and MongoDB GridFS."""
+    os.makedirs("model", exist_ok=True)
+    local_path = os.path.join("model", filename)
+    torch.save(state_dict, local_path)
+    if grid_fs is not None:
+        try:
+            fp16 = {k: v.half() if v.is_floating_point() else v for k, v in state_dict.items()}
+            buf = io.BytesIO()
+            torch.save(fp16, buf, _use_new_zipfile_serialization=False)
+            buf.seek(0)
+            grid_fs.put(buf.read(), filename=filename)
+            print(f"☁️ Saved {filename} to MongoDB GridFS.")
+        except Exception as g_err:
+            print(f"⚠️ GridFS save failed: {g_err}")
 
 def is_node_revoked(username):
     """Checks MySQL hospital registry for REVOKED status."""
@@ -639,10 +675,9 @@ def background_aggregation_worker():
                 training_state["loss_history"].append(avg_loss)
                 training_state["accuracy_history"].append(avg_acc)
 
-                # Save checkpoint
-                os.makedirs("model", exist_ok=True)
+                # Save checkpoint to disk + MongoDB GridFS
                 r = training_state["current_round"]
-                torch.save(global_model.state_dict(), f"model/global_model_v{r}_acc_{avg_acc:.2f}.pth")
+                save_checkpoint_to_gridfs(f"global_model_v{r}_acc_{avg_acc:.2f}.pth", global_model.state_dict())
 
                 print(f"🎉 [ASYNC ENGINE] Batch aggregation complete! Round: {r} | Avg Acc: {avg_acc:.2f}% | Avg Loss: {avg_loss:.4f}\n")
             except Exception as batch_err:
@@ -1521,6 +1556,21 @@ def predict_image(token_data):
         return jsonify({"model": saved_models})
 
     img = Image.open(file).convert('RGB')
+    model_id = request.form.get('model_id', 'brain_tumor_mri')
+
+    # Supervised Modality Gatekeeper: verify Brain MRI vs Other images
+    if model_id == 'brain_tumor_mri':
+        arr = np.asarray(img, dtype=np.float32)
+        # Brain MRIs have near-grayscale channels (low inter-channel color saturation)
+        channel_diff = float(np.mean(np.abs(arr[:, :, 0] - arr[:, :, 1]) + np.abs(arr[:, :, 1] - arr[:, :, 2])))
+        if channel_diff > 28.0:
+            return jsonify({
+                'prediction': 'NOT_BRAIN_MRI (Other Image / Domain)',
+                'confidence': 0.0,
+                'is_ood': True,
+                'model_used': 'ModalityGatekeeper',
+                'available_models': saved_models,
+            })
     transform = transforms.Compose([
         transforms.Resize((224,224)),
         transforms.ToTensor(),
@@ -1882,6 +1932,13 @@ HOSPITAL_DOCTORS = [
     {"id": "doc_2", "name": "Dr. R. Nair", "department": "Neurology", "prefix": "NEU", "room": "OP-204", "shift": "09:30 - 16:30", "max_tokens": 25, "is_available_today": True},
     {"id": "doc_3", "name": "Dr. S. Iyer", "department": "Pulmonology", "prefix": "PUL", "room": "OP-108", "shift": "10:00 - 18:00", "max_tokens": 30, "is_available_today": True},
 ]
+ENABLE_HOSPITAL_FEATURES = os.getenv("ENABLE_HOSPITAL_FEATURES", "false").lower() == "true"
+
+@app.before_request
+def gate_hospital_features():
+    if request.path.startswith("/api/patient/") or request.path.startswith("/api/op/") or request.path.startswith("/api/tasks"):
+        if not ENABLE_HOSPITAL_FEATURES:
+            return jsonify({"message": "Hospital OP & Task features are disabled (set ENABLE_HOSPITAL_FEATURES=true)"}), 403
 OP_TOKENS = []
 OP_COUNTERS = {"ONC": 1, "NEU": 1, "PUL": 1}
 DAILY_TASKS = [

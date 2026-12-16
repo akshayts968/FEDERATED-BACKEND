@@ -12,7 +12,7 @@ class BrainTumorCNN(nn.Module):
     def __init__(
         self,
         num_classes: int = 4,
-        pretrained: bool = True,
+        pretrained: bool = False,
         dropout_p: float = 0.3,
         arch: str = "densenet121",
     ):
@@ -96,3 +96,26 @@ def create_model(model_id: str = "brain_tumor_mri", pretrained: bool = False) ->
         pretrained=pretrained,
         arch=cfg.get("arch", "densenet121"),
     )
+
+
+class ModalityGatekeeper(nn.Module):
+    """
+    Supervised binary/multi-modality gatekeeper trained to distinguish
+    Brain MRI scans (class 0) from Other / Non-Brain-MRI images (class 1).
+    """
+
+    def __init__(self, num_modalities: int = 2):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(3, 16, kernel_size=3, padding=1),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(4),
+            nn.Conv2d(16, 32, kernel_size=3, padding=1),
+            nn.ReLU(inplace=True),
+            nn.AdaptiveAvgPool2d((1, 1)),
+            nn.Flatten(),
+            nn.Linear(32, num_modalities),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
