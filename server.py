@@ -1545,11 +1545,17 @@ def predict_image(token_data):
     selected_model = request.form.get('version')  
 
     models_folder = "model"
+    os.makedirs(models_folder, exist_ok=True)
     saved_models = []
-    if os.path.exists(models_folder):
-        for f in os.listdir(models_folder):
-            if f.endswith(".pth"):
-                saved_models.append({"filename": f})
+    for f in os.listdir(models_folder):
+        if f.endswith(".pth"):
+            saved_models.append({"filename": f})
+    if not saved_models and grid_fs is not None:
+        for grid_out in grid_fs.find().sort("uploadDate", -1):
+            local_p = os.path.join(models_folder, grid_out.filename)
+            with open(local_p, "wb") as out_f:
+                out_f.write(grid_out.read())
+            saved_models.append({"filename": grid_out.filename})
     saved_models = sorted(saved_models, key=lambda x: x["filename"])  
 
     if not file:
